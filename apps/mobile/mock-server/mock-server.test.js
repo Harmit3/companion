@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { createContractCheck } from "./contract";
 import { createHandler, tabsForBooking } from "./handlers";
+import { resolveNetworkPolicy } from "./network";
 import { MOCK_CLIENT_ID, MOCK_REDIRECT_URIS } from "./seed";
 import { MockStore } from "./store";
 
@@ -627,6 +628,237 @@ describe("mock server review regressions", () => {
       ]);
       expect(outcomes.map((response) => response.status)).toEqual([404, 200]);
     }
+  });
+
+
+  it("requires the network sign-in key even with an allow decision", async () => {
+    const store = new MockStore({ now: new Date(START) });
+    const handle = createHandler(store, { networkKey: "network-test", operatorKey: "operator-test" });
+    const { verifier, challenge } = await pkcePair();
+    const params = new URLSearchParams({
+      client_id: MOCK_CLIENT_ID, response_type: "code", redirect_uri: REDIRECT_URI,
+      state: "test", code_challenge: challenge, code_challenge_method: "S256", decision: "allow",
+    });
+    const url = `${BASE}/auth/oauth2/authorize?${params}`;
+    expect((await handle(new Request(url))).status).toBe(200);
+    expect(store.codes.size).toBe(0);
+    for (const networkKey of ["wrong", "operator-test"]) {
+      const response = await handle(new Request(url, {
+        method: "POST", body: new URLSearchParams({ networkKey }),
+      }));
+      expect(response.status).toBe(403);
+    }
+    expect(store.codes.size).toBe(0);
+    const accepted = await handle(new Request(url, {
+      method: "POST", body: new URLSearchParams({ networkKey: "network-test" }),
+    }));
+    expect(accepted.status).toBe(302);
+    const code = new URL(accepted.headers.get("location")).searchParams.get("code");
+    const tokenResponse = await handle(new Request(`${BASE}/api/auth/oauth/token`, {
+      method: "POST", body: new URLSearchParams({
+        grant_type: "authorization_code", client_id: MOCK_CLIENT_ID, code,
+        redirect_uri: REDIRECT_URI, code_verifier: verifier,
+      }),
+    }));
+    expect(tokenResponse.status).toBe(200);
+    const tokens = await tokenResponse.json();
+    expect((await handle(new Request(`${BASE}/v2/me`, {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    }))).status).toBe(200);
+    expect((await handle(new Request(`${BASE}/__mock/state`))).status).toBe(403);
+    expect((await handle(new Request(`${BASE}/__mock/state`, {
+      headers: { "X-Mock-Operator-Key": "operator-test" },
+    }))).status).toBe(200);
+  });
+
+  it.each(["reset", "expire-tokens"])("rejects a mutation begun before %s", async (operation) => {
+    const store = new MockStore({ now: new Date(START) });
+    const handle = createHandler(store, { operatorKey: "operator-test" });
+    const { access } = store.issueTokens(MOCK_CLIENT_ID, Number(store.data.me.id));
+    const original = store.data.me.name;
+    const generation = store.generation;
+    const barrier = await handle(new Request(`${BASE}/__mock/${operation}`, {
+      method: "POST", headers: { "X-Mock-Operator-Key": "operator-test" },
+    }));
+    expect(barrier.status).toBe(200);
+    const late = await handle(new Request(`${BASE}/v2/me`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${access.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "stale write" }),
+    }), generation);
+    expect(late.status).toBe(409);
+    expect(store.data.me.name).toBe(original);
+    const next = await handle(new Request(`${BASE}/v2/me`, {
+      headers: { Authorization: `Bearer ${access.token}` },
+    }));
+    expect(next.status).toBe(operation === "reset" ? 200 : 401);
+  });
+
+
+
+  it.each([
+    ["POST", "/api/auth/oauth/unknown"],
+    ["PATCH", "/api/auth/oauth/token"],
+    ["PUT", "/api/auth/oauth/refreshToken"],
+    ["POST", "/auth/oauth2/authorize"],
+  ])("rejects unsupported OAuth operation %s %s before decoding", async (method, pathname) => {
+    const { handle } = setup();
+    const request = new Request(`${BASE}${pathname}`, {
+      method, headers: { "Content-Type": "application/json" }, body: "{",
+    });
+    request.text = jest.fn(async () => { throw new Error("Body should not be read"); });
+    const response = await handle(request);
+    expect(response.status).toBe(404);
+    expect((await response.json()).error).toBe("invalid_request");
+    expect(request.text).not.toHaveBeenCalled();
+    expect(response.headers.get("location")).toBeNull();
+  });
+
+  it.each(["reset", "expire-tokens"])("completes a valid one-time code exchange across %s", async (operation) => {
+    const store = new MockStore({ now: new Date(START), appUrl: BASE });
+    const handle = createHandler(store, { operatorKey: "operator-test" });
+    const { verifier, challenge } = await pkcePair();
+    const query = new URLSearchParams({
+      client_id: MOCK_CLIENT_ID, response_type: "code", redirect_uri: REDIRECT_URI,
+      state: "test", code_challenge: challenge, code_challenge_method: "S256",
+    });
+    const authorization = await handle(new Request(`${BASE}/auth/oauth2/authorize?${query}`));
+    expect(authorization.status).toBe(302);
+    const code = new URL(authorization.headers.get("location")).searchParams.get("code");
+    const exchange = () => new Request(`${BASE}/api/auth/oauth/token`, {
+      method: "POST", body: new URLSearchParams({
+        grant_type: "authorization_code", client_id: MOCK_CLIENT_ID,
+        redirect_uri: REDIRECT_URI, code_verifier: verifier, code,
+      }),
+    });
+    const request = exchange();
+    const read = request.text.bind(request);
+    request.text = async () => {
+      const body = await read();
+      const barrier = await handle(new Request(`${BASE}/__mock/${operation}`, {
+        method: "POST", headers: { "X-Mock-Operator-Key": "operator-test" },
+      }));
+      expect(barrier.status).toBe(200);
+      return body;
+    };
+    const exchanged = await handle(request);
+    expect(exchanged.status).toBe(200);
+    const tokens = await exchanged.json();
+    expect(store.userForAccessToken(tokens.access_token)).toBe(Number(store.data.me.id));
+    expect(store.codes.has(code)).toBe(false);
+    const replay = await handle(exchange());
+    expect(replay.status).toBe(400);
+    expect((await replay.json()).error).toBe("invalid_grant");
+  });
+
+  it.each(["reset", "expire-tokens"])("keeps refresh and revocation valid across %s", async (operation) => {
+    const store = new MockStore({ now: new Date(START) });
+    const handle = createHandler(store, { operatorKey: "operator-test" });
+    const userId = Number(store.data.me.id);
+    const { refresh } = store.issueTokens(MOCK_CLIENT_ID, userId);
+    const toRevoke = store.issueTokens(MOCK_CLIENT_ID, userId);
+    const generation = store.generation;
+    expect((await handle(new Request(`${BASE}/__mock/${operation}`, {
+      method: "POST", headers: { "X-Mock-Operator-Key": "operator-test" },
+    }))).status).toBe(200);
+
+    const refreshRequest = () => new Request(`${BASE}/api/auth/oauth/refreshToken`, {
+      method: "POST",
+      body: new URLSearchParams({
+        grant_type: "refresh_token", client_id: MOCK_CLIENT_ID, refresh_token: refresh.token,
+      }),
+    });
+    const renewed = await handle(refreshRequest(), generation);
+    expect(renewed.status).toBe(200);
+    const tokens = await renewed.json();
+    expect(store.userForAccessToken(tokens.access_token)).toBe(userId);
+    expect(store.refreshTokens.has(refresh.token)).toBe(false);
+    expect((await handle(refreshRequest(), generation)).status).toBe(400);
+
+    for (const token of [toRevoke.access.token, toRevoke.refresh.token]) {
+      const revoked = await handle(new Request(`${BASE}/api/auth/oauth/revoke`, {
+        method: "POST", body: new URLSearchParams({ token }),
+      }), generation);
+      expect(revoked.status).toBe(200);
+    }
+    expect(store.accessTokens.has(toRevoke.access.token)).toBe(false);
+    expect(store.refreshTokens.has(toRevoke.refresh.token)).toBe(false);
+  });
+
+  it.each([
+    ["/v2/me", undefined, 401],
+    ["/v2/me", "invalid-token", 401],
+    ["/v2/not-implemented", "invalid-token", 404],
+  ])("rejects %s before decoding an invalid body", async (pathname, token, status) => {
+    const { handle } = setup();
+    const request = new Request(`${BASE}${pathname}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: "{",
+    });
+    request.text = jest.fn(async () => { throw new Error("Body should not be read"); });
+    expect((await handle(request)).status).toBe(status);
+    expect(request.text).not.toHaveBeenCalled();
+  });
+
+  it("rechecks credentials revoked while a valid body is being parsed", async () => {
+    const { handle, store } = setup();
+    const { access } = store.issueTokens(MOCK_CLIENT_ID, Number(store.data.me.id));
+    const original = store.data.me.name;
+    const request = new Request(`${BASE}/v2/me`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${access.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "revoked write" }),
+    });
+    const read = request.text.bind(request);
+    request.text = async () => {
+      const result = await read();
+      const revoked = await handle(new Request(`${BASE}/api/auth/oauth/revoke`, {
+        method: "POST", body: new URLSearchParams({ token: access.token }),
+      }));
+      expect(revoked.status).toBe(200);
+      return result;
+    };
+    expect((await handle(request)).status).toBe(401);
+    expect(store.data.me.name).toBe(original);
+  });
+
+  it("requires explicit plaintext opt-in and protects HTTPS tunnel sign-in", () => {
+    expect(resolveNetworkPolicy("127.0.0.1", "http://127.0.0.1:4010", false))
+      .toEqual({ requireNetworkKey: false, plaintext: false });
+    expect(resolveNetworkPolicy("::1", "http://[::1]:4010", false))
+      .toEqual({ requireNetworkKey: false, plaintext: false });
+    expect(() => resolveNetworkPolicy("0.0.0.0", "http://10.0.2.2:4010", false))
+      .toThrow("--allow-insecure-lan");
+    expect(() => resolveNetworkPolicy("0.0.0.0", "https://mock.example.test", false))
+      .toThrow("--allow-insecure-lan");
+    expect(resolveNetworkPolicy("0.0.0.0", "http://10.0.2.2:4010", true))
+      .toEqual({ requireNetworkKey: true, plaintext: true });
+    expect(() => resolveNetworkPolicy("127.0.0.1", "http://mock.example.test", false))
+      .toThrow("--allow-insecure-lan");
+    expect(resolveNetworkPolicy("127.0.0.1", "https://mock.example.test", false))
+      .toEqual({ requireNetworkKey: true, plaintext: false });
+  });
+
+  it("checks bearer expiry after body parsing", async () => {
+    let now = START;
+    const store = new MockStore({ clock: () => now, accessTokenTtlSeconds: 1 });
+    const handle = createHandler(store);
+    const { access } = store.issueTokens(MOCK_CLIENT_ID, Number(store.data.me.id));
+    const request = new Request(`${BASE}/v2/me`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${access.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "expired write" }),
+    });
+    const original = store.data.me.name;
+    const read = request.text.bind(request);
+    request.text = async () => {
+      const result = await read();
+      now += 2000;
+      return result;
+    };
+    expect((await handle(request)).status).toBe(401);
+    expect(store.data.me.name).toBe(original);
   });
 
   it("requires a distinct operator key and redacts webhook secrets", async () => {

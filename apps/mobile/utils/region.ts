@@ -16,6 +16,7 @@
 
 import { Platform } from "react-native";
 
+import { mockOrigin } from "./mockBackend";
 import { generalStorage, isChromeStorageAvailable } from "./storage";
 
 export type CalRegion = "us" | "eu";
@@ -126,26 +127,12 @@ function notify(): void {
  * When set, they replace the web app and API origins for every region. Leave them unset in
  * release builds. Read as literal `process.env.EXPO_PUBLIC_*` so Expo inlines them.
  */
-function originOverride(value: string | undefined): string | null {
-  if (typeof __DEV__ === "undefined" || !__DEV__) return null;
-  const trimmed = value?.trim().replace(/\/+$/, "");
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) return null;
-    return url.origin;
-  } catch {
-    return null;
-  }
-}
-
 export function getCalAppUrlOverride(): string | null {
-  return originOverride(process.env.EXPO_PUBLIC_CAL_APP_URL);
+  return mockOrigin;
 }
 
 export function getCalApiUrlOverride(): string | null {
-  return originOverride(process.env.EXPO_PUBLIC_CAL_API_URL);
+  return mockOrigin;
 }
 
 /** Fully-qualified origin of the Cal.com web app for the current region. */

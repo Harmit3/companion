@@ -45,6 +45,8 @@ export class MockStore {
   private readonly seedOptions: SeedOptions;
   private counter = 0;
   private eventTypeId = 0;
+  private requestGeneration = 0;
+  private requestQueue: Promise<void> = Promise.resolve();
 
   constructor(options: StoreOptions = {}) {
     const { accessTokenTtlSeconds, clock, ...seedOptions } = options;
@@ -58,9 +60,21 @@ export class MockStore {
     this.eventTypeId = this.nextId(this.data.eventTypes) - 1;
   }
 
+  get generation(): number {
+    return this.requestGeneration;
+  }
+
+  /** Serialize commits, including operator barriers, after request bodies have been read. */
+  runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.requestQueue.then(operation);
+    this.requestQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   /** Rebuild the seed around the current time (or `now`), keeping issued tokens valid. */
   reset(now?: Date): void {
     this.data = createSeed({ ...this.seedOptions, now: now ?? new Date(this.clock()) });
+    this.requestGeneration += 1;
     this.eventTypeId = this.nextId(this.data.eventTypes) - 1;
     this.unhandled.length = 0;
   }
@@ -111,6 +125,7 @@ export class MockStore {
 
   /** Expire every access token now, to exercise the app's refresh path. */
   expireAccessTokens(): number {
+    this.requestGeneration += 1;
     const now = this.clock();
     for (const record of this.accessTokens.values()) record.expiresAt = now - 1;
     return this.accessTokens.size;

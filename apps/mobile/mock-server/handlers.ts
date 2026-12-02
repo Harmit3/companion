@@ -1064,6 +1064,7 @@ function decideRegistration(ctx: Context): Response {
     row.decidedAt = nowIso(store);
     return ok({ kind: "declined" });
   }
+  recountCalEvent(data, params.uuid);
   const capacity = event.capacity as number | null;
   if (capacity !== null && (event.confirmedCount as number) >= capacity)
     return ok({ kind: "full" });
@@ -1246,6 +1247,8 @@ export interface HandlerOptions {
   assetOrigin?: string;
   /** Separate operator credential for fixture inspection and mutation. */
   operatorKey?: string;
+  /** Required to authorize a new session when listening beyond loopback. */
+  networkKey?: string;
   log?: (line: string) => void;
 }
 
@@ -1281,7 +1284,7 @@ function issueCode(store: MockStore, query: URLSearchParams): Response {
   return redirect(target.toString());
 }
 
-function authorize(store: MockStore, url: URL, options: HandlerOptions): Response {
+function authorize(store: MockStore, url: URL, options: HandlerOptions, body?: JsonObject): Response {
   const query = url.searchParams;
   const clientId = query.get("client_id");
   const redirectUri = query.get("redirect_uri");
@@ -1317,6 +1320,16 @@ function authorize(store: MockStore, url: URL, options: HandlerOptions): Respons
   }
   if (query.get("decision") === "deny")
     return authorizeError(redirectUri, state, "access_denied", "The user denied access.");
+  if (options.networkKey) {
+    if (body?.networkKey === options.networkKey) return issueCode(store, query);
+    return html(
+      page(
+        "Mock network access",
+        `<p>Enter the network access key printed by the mock server to authorize this fixture session.</p><form method="POST" action="${escapeHtml(url.pathname + url.search)}"><label>Network key <input type="password" name="networkKey" required autocomplete="off"></label><button type="submit">Allow</button></form>`
+      ),
+      body ? 403 : 200
+    );
+  }
   if (!options.requireConsent || query.get("decision") === "allow") return issueCode(store, query);
 
   const allow = new URL(url);
@@ -1347,8 +1360,7 @@ main{max-width:420px;margin:0 auto}h1{font-size:24px;line-height:1.25}
 <body><main><span class="badge">Mock Cal.com</span><h1>${title}</h1>${body}</main></body></html>`;
 }
 
-async function exchangeCode(store: MockStore, req: Request): Promise<Response> {
-  const body = await readBody(req);
+async function exchangeCode(store: MockStore, body: JsonObject): Promise<Response> {
   const {
     code,
     client_id: clientId,
@@ -1377,8 +1389,8 @@ async function exchangeCode(store: MockStore, req: Request): Promise<Response> {
   return tokenResponse(store, clientId, store.data.me.id as number, record.scope);
 }
 
-async function refresh(store: MockStore, req: Request): Promise<Response> {
-  const body = (await readBody(req)) as Record<string, string | undefined>;
+function refresh(store: MockStore, req: Request, parsed: JsonObject): Response {
+  const body = parsed as Record<string, string | undefined>;
   if (!body.client_id) return oauthError(400, "invalid_request");
   if (body.grant_type !== "refresh_token") return oauthError(400, "invalid_request");
   const client = store.data.oauthClients.find((item) => item.clientId === body.client_id);
@@ -1414,8 +1426,8 @@ function tokenResponse(
   );
 }
 
-async function revoke(store: MockStore, req: Request): Promise<Response> {
-  const body = (await readBody(req)) as Record<string, string | undefined>;
+function revoke(store: MockStore, parsed: JsonObject): Response {
+  const body = parsed as Record<string, string | undefined>;
   if (body.token) {
     store.accessTokens.delete(body.token);
     store.refreshTokens.delete(body.token);
@@ -1695,7 +1707,7 @@ const ROUTES: Route[] = [
 /** Mock-only endpoints for tests and scripts. */
 function adminRoute(store: MockStore, url: URL, method: string, req: Request, options: HandlerOptions): Response | null {
   if (
-    ["/__mock/reset", "/__mock/expire-tokens", "/__mock/seed"].includes(url.pathname) &&
+    ["/__mock/reset", "/__mock/expire-tokens", "/__mock/seed", "/__mock/state"].includes(url.pathname) &&
     (!options.operatorKey || req.headers.get("x-mock-operator-key") !== options.operatorKey)
   ) {
     return apiError(url, 403, "Mock operator credential required.");
@@ -1720,6 +1732,7 @@ function adminRoute(store: MockStore, url: URL, method: string, req: Request, op
   }
   if (url.pathname === "/__mock/reset" && method === "POST") {
     const nowParam = url.searchParams.get("now");
+    if (nowParam && !Number.isFinite(Date.parse(nowParam))) badRequest("now must be a valid date");
     store.reset(nowParam ? new Date(nowParam) : undefined);
     return json({ ok: true, now: store.data.meta.now });
   }
@@ -1743,80 +1756,114 @@ function adminRoute(store: MockStore, url: URL, method: string, req: Request, op
 export function createHandler(store: MockStore, options: HandlerOptions = {}) {
   const assetOrigin = (options.assetOrigin ?? "https://app.cal.com").replace(/\/+$/, "");
 
-  return async function handle(req: Request): Promise<Response> {
+  return async function handle(req: Request, generation = store.generation): Promise<Response> {
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
     try {
-      const admin = adminRoute(store, url, method, req, options);
-      if (admin) return admin;
+      const isOAuth = url.pathname.startsWith("/api/auth/oauth/") ||
+        url.pathname === "/auth/oauth2/authorize";
+      const isApi = url.pathname.startsWith("/v2/");
+      const isAuthorize = url.pathname === "/auth/oauth2/authorize" &&
+        (method === "GET" || (method === "POST" && Boolean(options.networkKey)));
+      const isTokenOperation = method === "POST" &&
+        ["/api/auth/oauth/token", "/api/auth/oauth/refreshToken", "/api/auth/oauth/revoke"].includes(url.pathname);
+      // Only dispatched OAuth operations may decode a body. Unknown OAuth URLs
+      // must not fall through to the asset redirect or parse untrusted input.
+      if (isOAuth && !isAuthorize && !isTokenOperation) {
+        return oauthError(404, "invalid_request", "Unsupported mock OAuth endpoint.");
+      }
+      const match = isApi
+        ? ROUTES.map((candidate) => ({
+            candidate,
+            found: candidate.pattern.exec(url.pathname),
+          })).find(({ candidate, found }) => found && candidate.method === method)
+        : undefined;
+      const header = req.headers.get("authorization") ?? "";
+      const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+      const unauthorized = () =>
+        apiError(url, 401, "ApiAuthStrategy - access token - Invalid Access Token.");
+      // Reject stale fixture work and unauthorized known routes before parsing.
+      // Unknown routes never parse a body; they are recorded inside the queue.
+      if (isApi && generation !== store.generation) {
+        return apiError(url, 409, "Mock state changed; retry the request.");
+      }
+      if (match?.candidate.auth && (!token || store.userForAccessToken(token) === null)) {
+        return unauthorized();
+      }
+      const hasBody = method === "POST" || method === "PATCH" || method === "PUT";
+      const isImageUpload = /\/(cover-image|person-avatar)$/.test(url.pathname);
+      const parsed = hasBody && !isImageUpload && (isAuthorize || isTokenOperation || match)
+        ? await readBody(req)
+        : {};
+      return await store.runExclusive(async () => {
+        const admin = adminRoute(store, url, method, req, options);
+        if (admin) return admin;
 
-      // The web app's OAuth endpoints.
-      if (url.pathname === "/auth/oauth2/authorize" && method === "GET")
-        return authorize(store, url, options);
-      if (url.pathname === "/api/auth/oauth/token" && method === "POST")
-        return await exchangeCode(store, req);
-      if (url.pathname === "/api/auth/oauth/refreshToken" && method === "POST")
-        return await refresh(store, req);
-      if (url.pathname === "/api/auth/oauth/revoke" && method === "POST") return await revoke(store, req);
+        // Reset and access-token expiry are fixture barriers, not OAuth
+        // session barriers. Codes and refresh tokens intentionally survive;
+        // validate them against the current store under this exclusive queue.
+        if (isApi && generation !== store.generation) {
+          return apiError(url, 409, "Mock state changed; retry the request.");
+        }
 
-      if (url.pathname.startsWith("/v2/")) {
-        const match = ROUTES.map((candidate) => ({
-          candidate,
-          found: candidate.pattern.exec(url.pathname),
-        })).find(({ candidate, found }) => found && candidate.method === method);
-        if (!match?.found) {
-          store.unhandled.push({
-            method,
-            path: url.pathname,
-            at: new Date(store.clock()).toISOString(),
+        // The web app's OAuth endpoints.
+        if (isAuthorize)
+          return authorize(store, url, options, method === "POST" ? parsed : undefined);
+        if (url.pathname === "/api/auth/oauth/token" && method === "POST")
+          return await exchangeCode(store, parsed);
+        if (url.pathname === "/api/auth/oauth/refreshToken" && method === "POST")
+          return refresh(store, req, parsed);
+        if (url.pathname === "/api/auth/oauth/revoke" && method === "POST") return revoke(store, parsed);
+
+        if (isApi) {
+          if (!match?.found) {
+            store.unhandled.push({
+              method,
+              path: url.pathname,
+              at: new Date(store.clock()).toISOString(),
+            });
+            options.log?.(`UNHANDLED ${method} ${url.pathname}`);
+            return apiError(url, 404, `Cannot ${method} ${url.pathname}`);
+          }
+          // A credential may expire or be revoked during body parsing.
+          const userId = token ? store.userForAccessToken(token) : null;
+          if (match.candidate.auth && userId === null) return unauthorized();
+          const params: Params = {};
+          match.candidate.keys.forEach((key, index) => {
+            params[key] = decodeURIComponent(match.found?.[index + 1] ?? "");
           });
-          options.log?.(`UNHANDLED ${method} ${url.pathname}`);
-          return apiError(url, 404, `Cannot ${method} ${url.pathname}`);
+          const ctx: Context = {
+            req,
+            url,
+            params,
+            store,
+            data: store.data,
+            userId: userId ?? 0,
+            body: () => Promise.resolve(parsed),
+          };
+          return await match.candidate.handler(ctx);
         }
-        const header = req.headers.get("authorization") ?? "";
-        const token = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
-        const userId = token ? store.userForAccessToken(token) : null;
-        if (match.candidate.auth && userId === null) {
-          return apiError(url, 401, "ApiAuthStrategy - access token - Invalid Access Token.");
+
+        // Cal Video 2.0 needs the real video service; answer like an unavailable one.
+        if (url.pathname.startsWith("/api/video/")) {
+          return json({ message: "Cal Video isn't available on the mock server." }, 503);
         }
-        const params: Params = {};
-        match.candidate.keys.forEach((key, index) => {
-          params[key] = decodeURIComponent(match.found?.[index + 1] ?? "");
-        });
-        const hasBody = method === "POST" || method === "PATCH" || method === "PUT";
-        const isImageUpload = /\/(cover-image|person-avatar)$/.test(url.pathname);
-        const parsed = hasBody && !isImageUpload ? await readBody(req) : {};
-        const ctx: Context = {
-          req,
-          url,
-          params,
-          store,
-          data: store.data,
-          userId: userId ?? 0,
-          body: () => Promise.resolve(parsed),
-        };
-        return await match.candidate.handler(ctx);
-      }
 
-      // Cal Video 2.0 needs the real video service; answer like an unavailable one.
-      if (url.pathname.startsWith("/api/video/")) {
-        return json({ message: "Cal Video isn't available on the mock server." }, 503);
-      }
+        // Web pages the app opens in a browser (booking pages, settings, video rooms).
+        if (method === "GET" && !/\.(svg|png|jpe?g|webp|ico)$/i.test(url.pathname)) {
+          return html(
+            page(
+              "Cal.com web page",
+              `<p>The app opened <code>${escapeHtml(url.pathname + url.search)}</code>.</p><p>The mock server only stands in for the API; this page exists so links have somewhere to land.</p>`
+            )
+          );
+        }
 
-      // Web pages the app opens in a browser (booking pages, settings, video rooms).
-      if (method === "GET" && !/\.(svg|png|jpe?g|webp|ico)$/i.test(url.pathname)) {
-        return html(
-          page(
-            "Cal.com web page",
-            `<p>The app opened <code>${escapeHtml(url.pathname + url.search)}</code>.</p><p>The mock server only stands in for the API; this page exists so links have somewhere to land.</p>`
-          )
-        );
-      }
-
-      // App-store icons and other static assets come from production.
-      return redirect(`${assetOrigin}${url.pathname}${url.search}`);
+        // App-store icons and other static assets come from production.
+        return redirect(`${assetOrigin}${url.pathname}${url.search}`);
+      });
     } catch (error) {
-      if (url.pathname.startsWith("/api/auth/oauth/") && error instanceof HttpError) {
+      if ((url.pathname.startsWith("/api/auth/oauth/") || url.pathname === "/auth/oauth2/authorize") && error instanceof HttpError) {
         return oauthError(error.status, "invalid_request", error.message);
       }
       if (error instanceof HttpError) return apiError(url, error.status, error.message);

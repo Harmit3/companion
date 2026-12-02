@@ -26,23 +26,35 @@ EXPO_PUBLIC_CALCOM_OAUTH_REDIRECT_URI=expo-wxt-app://oauth/callback
 
 Remove those lines to go back to production. `EXPO_PUBLIC_CAL_APP_URL` and
 `EXPO_PUBLIC_CAL_API_URL` replace both regions' hosts (see `utils/region.ts`), so never set
-them for a release build. Overrides are ignored outside development bundles.
+them for a release build. Both overrides must resolve to the same origin; they are enabled only in native iOS/Android development bundles. Each origin gets its own authentication and query-cache storage, so switching origins or removing overrides cannot restore the other backend’s credentials. Browser-extension builds use production routing.
 
-Then tap **Continue with Cal.com**. The mock approves at once and you're signed in as the
-seeded host, Avery Chen.
+Then tap **Continue with Cal.com**. On loopback the mock approves at once, unless
+`--consent` is set. Network access requires the separate sign-in key. You're signed in as
+the seeded host, Avery Chen.
 
 | Flag | Default | What it does |
 |---|---|---|
 | `--port` | `4010` | Port (`MOCK_CAL_PORT`). |
-| `--host` | `127.0.0.1` | Interface. Use `0.0.0.0` for a phone or the Android emulator. |
+| `--host` | `127.0.0.1` | Interface. Prefer loopback; use `0.0.0.0` only when explicitly allowing LAN access. |
+| `--allow-insecure-lan` | off | Explicitly allow unencrypted HTTP beyond loopback. Startup warns about interception. |
 | `--consent` | off | Show an Allow/Deny page instead of approving at once. |
 | `--now` | current time | Build the data around another moment, e.g. for stable screenshots. |
 | `--time-zone` | `America/New_York` | The host's time zone. |
 | `--access-token-ttl` | `1800` | Seconds an access token lasts. Set it low to exercise refresh. |
 
-**Android emulator:** run with `--host 0.0.0.0` and `MOCK_CAL_PUBLIC_URL=http://10.0.2.2:4010`,
-and use `http://10.0.2.2:4010` for both app settings. **Physical device:** use your computer's
-LAN address the same way.
+**Android emulator / physical device:** when using an isolated, trusted development network,
+run with `--host 0.0.0.0 --allow-insecure-lan` and set `MOCK_CAL_PUBLIC_URL` to
+`http://10.0.2.2:4010` (Android emulator) or your computer's LAN origin (physical device).
+Use the printed origin for both app settings. Plain HTTP exposes the network key, OAuth
+tokens and fixture data to observers; never use real data or an untrusted network.
+
+**HTTPS tunnel (preferred for remote devices):** bind the mock to `127.0.0.1` and use a
+trusted, access-controlled HTTPS tunnel terminating locally. Set `MOCK_CAL_PUBLIC_URL` to
+its HTTPS origin. No plaintext opt-in is needed because the HTTP listener remains on loopback.
+The server cannot verify the tunnel configuration; ensure the origin routes only through it.
+
+For either network setup, enter the separately printed network sign-in key on the OAuth page
+(or set `MOCK_CAL_NETWORK_KEY` before startup). The operator key is not an app login credential.
 
 ## What's seeded
 
@@ -90,14 +102,14 @@ Routes the mock doesn't implement answer 404 and are listed in `GET /__mock/stat
 
 ## Mock-only endpoints
 
-For reset, token expiry and seed inspection, send the `X-Mock-Operator-Key` header shown at startup (or set `MOCK_CAL_OPERATOR_KEY` before launching). This is separate from app OAuth tokens. Seed inspection redacts webhook secrets.
+For state inspection, reset, token expiry and seed inspection, send the `X-Mock-Operator-Key` header shown at startup (or set `MOCK_CAL_OPERATOR_KEY` before launching). This is separate from app OAuth tokens. Seed inspection redacts webhook secrets.
 
 | Endpoint | What it does |
 |---|---|
 | `GET /__mock/state` | Counts, OAuth clients, and requests to unimplemented routes. |
 | `GET /__mock/seed` | Current data set, with webhook secrets removed. |
-| `POST /__mock/reset[?now=ISO]` | Rebuild the seed (around now, or the given time). Tokens stay valid. |
-| `POST /__mock/expire-tokens` | Expire every access token, to test the app's refresh path. |
+| `POST /__mock/reset[?now=ISO]` | Rebuild the seed (around now, or the given time). Tokens stay valid; stale fixture requests are rejected. OAuth authorization, code exchange, refresh and revocation still operate on the current session maps. |
+| `POST /__mock/expire-tokens` | Expire every access token and reject stale fixture requests. Valid authorization codes and refresh tokens can still be exchanged, and tokens can be revoked. |
 
 ## Tests
 
@@ -115,5 +127,6 @@ contradicts calcom/cal's source types and how each is handled.
 | `store.ts` | In-memory state: data, codes, tokens. |
 | `handlers.ts` | The `(Request) => Response` handler: OAuth, API v2 routes, mock endpoints. |
 | `server.ts` | The HTTP server (`node:http`, so it also runs under Bun or Node). |
+| `network.ts` | Loopback, tunnel and plaintext LAN startup policy. |
 | `contract.ts` | Checks a response against the OpenAPI spec. |
 | `time.ts` | Wall-clock times in a time zone, for the seed. |
