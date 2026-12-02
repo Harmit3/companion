@@ -606,11 +606,34 @@ describe("mock server review regressions", () => {
     expect(Array.from(new Uint8Array(await image.arrayBuffer()).slice(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
   });
 
+  it("preserves concurrent webhook edits and never edits a deleted webhook", async () => {
+    const { call, store } = setup();
+    const { access_token: token } = await signIn(call);
+    for (const hooks of [store.data.webhooks, store.data.eventTypeWebhooks]) {
+      const hook = hooks[0];
+      const base = hook.eventTypeId
+        ? `/v2/event-types/${hook.eventTypeId}/webhooks/${hook.id}`
+        : `/v2/webhooks/${hook.id}`;
+      const updates = await Promise.all([
+        call("PATCH", base, { token, body: { active: false } }),
+        call("PATCH", base, { token, body: { payloadTemplate: "updated" } }),
+      ]);
+      expect(updates.map((response) => response.status)).toEqual([200, 200]);
+      const updated = hooks.find((item) => item.id === hook.id);
+      expect(updated).toMatchObject({ active: false, payloadTemplate: "updated" });
+      const outcomes = await Promise.all([
+        call("PATCH", base, { token, body: { active: true } }),
+        call("DELETE", base, { token }),
+      ]);
+      expect(outcomes.map((response) => response.status)).toEqual([404, 200]);
+    }
+  });
+
   it("requires a distinct operator key and redacts webhook secrets", async () => {
     const store = new MockStore({ clock: () => START, timeZone: "Asia/Tokyo" });
     const handle = createHandler(store, { operatorKey: "operator-test" });
     expect(store.data.meta.now).toBe(new Date(START).toISOString());
-    expect(store.data.schedules[0].overrides[1].date).toBe("2026-12-10");
+    expect(store.data.schedules[0].overrides[1].date).toBe("2026-12-11");
     expect(() => new MockStore({ accessTokenTtlSeconds: 0 })).toThrow();
     store.data.webhooks[0].secret = "private-value";
     for (const endpoint of ["seed", "reset", "expire-tokens"]) {

@@ -121,7 +121,7 @@ async function readBody(req: Request): Promise<JsonObject> {
     return Object.fromEntries(new URLSearchParams(await req.text()));
   }
   if (type.includes("multipart/form-data")) {
-    const form = await req.formData();
+    const form = await req.formData().catch(() => badRequest("Request body is not valid multipart data."));
     const out: JsonObject = {};
     form.forEach((value, key) => {
       out[key] = typeof value === "string" ? value : `[file ${key}]`;
@@ -899,8 +899,8 @@ async function updateCalEvent(ctx: Context): Promise<Response> {
     confirmedCount: _confirmedCount,
     ...changes
   } = body;
-  const start = changes.startTime ?? event.startTime;
-  const end = changes.endTime ?? event.endTime;
+  const start = changes.startTime === undefined ? event.startTime : changes.startTime;
+  const end = changes.endTime === undefined ? event.endTime : changes.endTime;
   if (
     typeof start !== "string" ||
     typeof end !== "string" ||
@@ -1732,7 +1732,7 @@ function adminRoute(store: MockStore, url: URL, method: string, req: Request, op
     return json(data);
   }
   if (url.pathname.startsWith("/__mock/media/")) {
-    const fixture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII=";
+    const fixture = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAALUlEQVR4nGOMqljAQEvARFPTRy0YtWDUglELRi0YtWDUglELRi0YtWDUAioCABRTAbJQBp1TAAAAAElFTkSuQmCC";
     return new Response(Uint8Array.from(atob(fixture), (char) => char.charCodeAt(0)), {
       headers: { "Content-Type": "image/png" },
     });

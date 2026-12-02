@@ -127,7 +127,7 @@ function notify(): void {
  * release builds. Read as literal `process.env.EXPO_PUBLIC_*` so Expo inlines them.
  */
 function originOverride(value: string | undefined): string | null {
-  if (!__DEV__) return null;
+  if (typeof __DEV__ === "undefined" || !__DEV__) return null;
   const trimmed = value?.trim().replace(/\/+$/, "");
   if (!trimmed) return null;
   try {
