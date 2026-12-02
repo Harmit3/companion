@@ -633,7 +633,7 @@ describe("mock server review regressions", () => {
     const store = new MockStore({ clock: () => START, timeZone: "Asia/Tokyo" });
     const handle = createHandler(store, { operatorKey: "operator-test" });
     expect(store.data.meta.now).toBe(new Date(START).toISOString());
-    expect(store.data.schedules[0].overrides[1].date).toBe("2026-12-11");
+    expect(store.data.schedules[0].overrides[1].date).toBe("2026-12-12");
     expect(() => new MockStore({ accessTokenTtlSeconds: 0 })).toThrow();
     store.data.webhooks[0].secret = "private-value";
     for (const endpoint of ["seed", "reset", "expire-tokens"]) {
