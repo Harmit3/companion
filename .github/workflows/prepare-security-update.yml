@@ -1,0 +1,83 @@
+name: Prepare targeted security updates
+
+on:
+  push:
+    branches: [test/pr-238-security]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: 1.3.0
+      - name: Refresh only affected lock entries from npm metadata
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const targets = [
+            ['cross-spawn', '7.0.6', '7.1.0'],
+            ['minimatch', '11.0.5', '11.0.7'],
+            ['ws', '8.21.0', '8.23.0'],
+          ];
+          let lock = fs.readFileSync('bun.lock', 'utf8');
+          let manifest = fs.readFileSync('package.json', 'utf8');
+          const sortMap = (map = {}) => JSON.stringify(Object.entries(map).sort(([a], [b]) => a.localeCompare(b)));
+          for (const [name, oldVersion, newVersion] of targets) {
+            const response = await fetch('https://registry.npmjs.org/' + name + '/' + newVersion);
+            if (!response.ok) throw new Error('Registry lookup failed: ' + name + ' ' + response.status);
+            const next = await response.json();
+            if (next.name !== name || next.version !== newVersion || !next.dist?.integrity?.startsWith('sha512-')) throw new Error('Unexpected registry metadata: ' + name);
+            let count = 0;
+            lock = lock.split('\n').map(line => {
+              const match = line.match(/^(\s*"[^"]+": )(\[.*\])(,?\s*)$/);
+              if (!match) return line;
+              const tuple = JSON.parse(match[2]);
+              if (tuple[0] !== name + '@' + oldVersion) return line;
+              const metadata = tuple[2] || {};
+              for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+                if (sortMap(metadata[field]) !== sortMap(next[field])) throw new Error(name + ' changed ' + field + '; resolve with Bun instead of patching directly');
+              }
+              const optionalPeers = Object.keys(next.peerDependenciesMeta || {}).filter(key => next.peerDependenciesMeta[key].optional).sort();
+              if (JSON.stringify([...(metadata.optionalPeers || [])].sort()) !== JSON.stringify(optionalPeers)) throw new Error(name + ' changed optional peers');
+              count++;
+              return line.replace(JSON.stringify(tuple[0]), JSON.stringify(name + '@' + newVersion)).replace(JSON.stringify(tuple[3]), JSON.stringify(next.dist.integrity));
+            }).join('\n');
+            if (!count) throw new Error('No matching lock entries: ' + name);
+            console.log(name + ': updated ' + count + ' lock entries');
+          }
+          const oldOverride = '"ws": "8.21.0"';
+          const newOverride = '"ws": "8.23.0"';
+          if (!manifest.includes(oldOverride) || !lock.includes(oldOverride)) throw new Error('Missing ws override');
+          manifest = manifest.replace(oldOverride, newOverride);
+          lock = lock.replace(oldOverride, newOverride);
+          fs.writeFileSync('package.json', manifest);
+          fs.writeFileSync('bun.lock', lock);
+          NODE
+          git diff --stat
+          git diff -- package.json bun.lock > security-update.patch
+      - name: Verify frozen installation
+        run: bun install --frozen-lockfile
+      - name: Verify production dependency audit
+        run: bun audit --prod --audit-level=high
+      - name: Verify mobile unit tests
+        run: bun run mobile:test
+      - name: Upload proposed patch and lockfile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-update-candidate
+          path: |
+            security-update.patch
+            package.json
+            bun.lock
+          if-no-files-found: error
