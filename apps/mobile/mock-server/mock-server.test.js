@@ -629,6 +629,91 @@ describe("mock server review regressions", () => {
     }
   });
 
+
+  it("requires the network sign-in key even with an allow decision", async () => {
+    const store = new MockStore({ now: new Date(START) });
+    const handle = createHandler(store, { networkKey: "network-test", operatorKey: "operator-test" });
+    const { verifier, challenge } = await pkcePair();
+    const params = new URLSearchParams({
+      client_id: MOCK_CLIENT_ID, response_type: "code", redirect_uri: REDIRECT_URI,
+      state: "test", code_challenge: challenge, code_challenge_method: "S256", decision: "allow",
+    });
+    const url = `${BASE}/auth/oauth2/authorize?${params}`;
+    expect((await handle(new Request(url))).status).toBe(200);
+    expect(store.codes.size).toBe(0);
+    for (const networkKey of ["wrong", "operator-test"]) {
+      const response = await handle(new Request(url, {
+        method: "POST", body: new URLSearchParams({ networkKey }),
+      }));
+      expect(response.status).toBe(403);
+    }
+    expect(store.codes.size).toBe(0);
+    const accepted = await handle(new Request(url, {
+      method: "POST", body: new URLSearchParams({ networkKey: "network-test" }),
+    }));
+    expect(accepted.status).toBe(302);
+    const code = new URL(accepted.headers.get("location")).searchParams.get("code");
+    const tokenResponse = await handle(new Request(`${BASE}/api/auth/oauth/token`, {
+      method: "POST", body: new URLSearchParams({
+        grant_type: "authorization_code", client_id: MOCK_CLIENT_ID, code,
+        redirect_uri: REDIRECT_URI, code_verifier: verifier,
+      }),
+    }));
+    expect(tokenResponse.status).toBe(200);
+    const tokens = await tokenResponse.json();
+    expect((await handle(new Request(`${BASE}/v2/me`, {
+      headers: { Authorization: `Bearer ${tokens.access_token}` },
+    }))).status).toBe(200);
+    expect((await handle(new Request(`${BASE}/__mock/state`))).status).toBe(403);
+    expect((await handle(new Request(`${BASE}/__mock/state`, {
+      headers: { "X-Mock-Operator-Key": "operator-test" },
+    }))).status).toBe(200);
+  });
+
+  it.each(["reset", "expire-tokens"])("rejects a mutation begun before %s", async (operation) => {
+    const store = new MockStore({ now: new Date(START) });
+    const handle = createHandler(store, { operatorKey: "operator-test" });
+    const { access } = store.issueTokens(MOCK_CLIENT_ID, Number(store.data.me.id));
+    const original = store.data.me.name;
+    const generation = store.generation;
+    const barrier = await handle(new Request(`${BASE}/__mock/${operation}`, {
+      method: "POST", headers: { "X-Mock-Operator-Key": "operator-test" },
+    }));
+    expect(barrier.status).toBe(200);
+    const late = await handle(new Request(`${BASE}/v2/me`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${access.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "stale write" }),
+    }), generation);
+    expect(late.status).toBe(409);
+    expect(store.data.me.name).toBe(original);
+    const next = await handle(new Request(`${BASE}/v2/me`, {
+      headers: { Authorization: `Bearer ${access.token}` },
+    }));
+    expect(next.status).toBe(operation === "reset" ? 200 : 401);
+  });
+
+  it("checks bearer expiry after body parsing", async () => {
+    let now = START;
+    const store = new MockStore({ clock: () => now, accessTokenTtlSeconds: 1 });
+    const handle = createHandler(store);
+    const { access } = store.issueTokens(MOCK_CLIENT_ID, Number(store.data.me.id));
+    const request = new Request(`${BASE}/v2/me`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${access.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "expired write" }),
+    });
+    const original = store.data.me.name;
+    const read = request.text.bind(request);
+    request.text = async () => {
+      const result = await read();
+      now += 2000;
+      return result;
+    };
+    expect((await handle(request)).status).toBe(401);
+    expect(store.data.me.name).toBe(original);
+  });
+
   it("requires a distinct operator key and redacts webhook secrets", async () => {
     const store = new MockStore({ clock: () => START, timeZone: "Asia/Tokyo" });
     const handle = createHandler(store, { operatorKey: "operator-test" });

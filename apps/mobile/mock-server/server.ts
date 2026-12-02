@@ -29,6 +29,9 @@ const reference = now ? Date.parse(now) : Date.now();
 if (!Number.isFinite(reference)) throw new Error("--now must be a valid date");
 const startedAt = Date.now();
 const operatorKey = process.env.MOCK_CAL_OPERATOR_KEY || randomBytes(24).toString("hex");
+const loopback = ["127.0.0.1", "::1", "localhost"].includes(host);
+const networkKey = loopback ? undefined : process.env.MOCK_CAL_NETWORK_KEY || randomBytes(24).toString("hex");
+if (networkKey && networkKey === operatorKey) throw new Error("Network and operator keys must be distinct");
 
 const store = new MockStore({
   appUrl: publicUrl,
@@ -40,6 +43,7 @@ const store = new MockStore({
 const handle = createHandler(store, {
   requireConsent: flag("consent") === "true",
   operatorKey,
+  networkKey,
   log: (line) => console.log(line),
 });
 
@@ -64,10 +68,11 @@ async function toRequest(incoming: IncomingMessage): Promise<Request> {
 
 const server = createServer(async (incoming, outgoing) => {
   const started = Date.now();
+  const generation = store.generation;
   try {
     const request = await toRequest(incoming);
     if (incoming.aborted || outgoing.destroyed || !outgoing.writable) return;
-    const response = await handle(request);
+    const response = await handle(request, generation);
     const body = Buffer.from(await response.arrayBuffer());
     if (outgoing.destroyed || !outgoing.writable) return;
     outgoing.writeHead(response.status, Object.fromEntries(response.headers.entries()));
@@ -99,5 +104,6 @@ Put these in apps/mobile/.env.local, then rebuild or restart Metro:
   EXPO_PUBLIC_CALCOM_OAUTH_REDIRECT_URI=${MOCK_REDIRECT_URIS[0]}
 
 Mock endpoints: GET /__mock/state, POST /__mock/reset, POST /__mock/expire-tokens, GET /__mock/seed
-  Operator header for reset, expire-tokens and seed: X-Mock-Operator-Key: ${operatorKey}`);
+  Operator header for state, reset, expire-tokens and seed: X-Mock-Operator-Key: ${operatorKey}
+  ${networkKey ? `Network sign-in key: ${networkKey}` : "Network sign-in: loopback only"}`);
 });
