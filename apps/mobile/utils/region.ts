@@ -127,8 +127,17 @@ function notify(): void {
  * release builds. Read as literal `process.env.EXPO_PUBLIC_*` so Expo inlines them.
  */
 function originOverride(value: string | undefined): string | null {
+  if (!__DEV__) return null;
   const trimmed = value?.trim().replace(/\/+$/, "");
-  return trimmed ? trimmed : null;
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
 }
 
 export function getCalAppUrlOverride(): string | null {

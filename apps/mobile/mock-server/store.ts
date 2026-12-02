@@ -44,18 +44,24 @@ export class MockStore {
   readonly clock: () => number;
   private readonly seedOptions: SeedOptions;
   private counter = 0;
+  private eventTypeId = 0;
 
   constructor(options: StoreOptions = {}) {
     const { accessTokenTtlSeconds, clock, ...seedOptions } = options;
     this.seedOptions = seedOptions;
-    this.data = createSeed(seedOptions);
-    this.accessTokenTtlSeconds = accessTokenTtlSeconds ?? ACCESS_TOKEN_TTL_SECONDS;
     this.clock = clock ?? Date.now;
+    this.accessTokenTtlSeconds = accessTokenTtlSeconds ?? ACCESS_TOKEN_TTL_SECONDS;
+    if (!Number.isFinite(this.accessTokenTtlSeconds) || this.accessTokenTtlSeconds <= 0) {
+      throw new Error("access-token-ttl must be positive and finite");
+    }
+    this.data = createSeed({ ...seedOptions, now: seedOptions.now ?? new Date(this.clock()) });
+    this.eventTypeId = this.nextId(this.data.eventTypes) - 1;
   }
 
   /** Rebuild the seed around the current time (or `now`), keeping issued tokens valid. */
   reset(now?: Date): void {
     this.data = createSeed({ ...this.seedOptions, now: now ?? new Date(this.clock()) });
+    this.eventTypeId = this.nextId(this.data.eventTypes) - 1;
     this.unhandled.length = 0;
   }
 
@@ -70,6 +76,11 @@ export class MockStore {
 
   nextId(items: { [key: string]: unknown }[], key = "id"): number {
     return items.reduce((max, item) => Math.max(max, Number(item[key]) || 0), 0) + 1;
+  }
+
+  nextEventTypeId(): number {
+    this.eventTypeId = Math.max(this.eventTypeId + 1, this.nextId(this.data.eventTypes));
+    return this.eventTypeId;
   }
 
   issueTokens(clientId: string, userId: number) {

@@ -11,7 +11,7 @@
  *   401 without a valid token, bookings filtered with production's tab rules.
  */
 
-import type { Json, JsonObject, SeedData } from "./seed.ts";
+import { eventTypeDefaults, type Json, type JsonObject, type SeedData } from "./seed.ts";
 import { AUTHORIZATION_CODE_TTL_SECONDS, type MockStore } from "./store.ts";
 import { addMinutes, iso } from "./time.ts";
 
@@ -176,14 +176,22 @@ function numberParam(url: URL, name: string): number | undefined {
 
 /** Opaque cursor pagination for Cal Events lists (`{ nextCursor, hasMore }`). */
 function cursorPage<T>(items: T[], url: URL, defaultLimit: number, maxLimit: number) {
-  const limit = Math.min(numberParam(url, "limit") ?? defaultLimit, maxLimit);
+  const requestedLimit = numberParam(url, "limit") ?? defaultLimit;
+  if (!Number.isInteger(requestedLimit)) badRequest("limit must be an integer");
+  const limit = Math.min(requestedLimit, maxLimit);
   if (limit < 1) badRequest("limit must not be less than 1");
   const cursor = url.searchParams.get("cursor");
   let offset = 0;
   if (cursor) {
-    const decoded = Number(atob(cursor.replace(/-/g, "+").replace(/_/g, "/")).replace("o:", ""));
-    if (!Number.isInteger(decoded) || decoded < 0) badRequest("Invalid cursor");
-    offset = decoded;
+    let decoded: string;
+    try {
+      decoded = atob(cursor.replace(/-/g, "+").replace(/_/g, "/"));
+    } catch {
+      badRequest("Invalid cursor");
+    }
+    if (!/^o:\d+$/.test(decoded)) badRequest("Invalid cursor");
+    offset = Number(decoded.slice(2));
+    if (!Number.isSafeInteger(offset)) badRequest("Invalid cursor");
   }
   const page = items.slice(offset, offset + limit);
   const hasMore = offset + limit < items.length;
@@ -391,9 +399,9 @@ function confirmBooking(ctx: Context): Response {
 }
 
 async function declineBooking(ctx: Context): Promise<Response> {
+  const body = await ctx.body();
   const booking = findBooking(ctx.data, ctx.params.uid);
   if (booking.status !== "pending") badRequest(`Booking with uid=${booking.uid} is not pending.`);
-  const body = await ctx.body();
   booking.status = "rejected";
   if (typeof body.reason === "string" && body.reason) booking.cancellationReason = body.reason;
   touch(ctx.store, booking);
@@ -402,10 +410,10 @@ async function declineBooking(ctx: Context): Promise<Response> {
 
 async function rescheduleBooking(ctx: Context): Promise<Response> {
   const { data, params, store } = ctx;
+  const body = await ctx.body();
   const original = findBooking(data, params.uid);
   if (TERMINAL.includes(original.status as string))
     badRequest("Can't reschedule a cancelled booking.");
-  const body = await ctx.body();
   const start = typeof body.start === "string" ? Date.parse(body.start) : Number.NaN;
   if (Number.isNaN(start)) badRequest("start must be a valid ISO 8601 date string");
   const duration = original.duration as number;
@@ -443,16 +451,17 @@ async function rescheduleBooking(ctx: Context): Promise<Response> {
 async function markAbsent(ctx: Context): Promise<Response> {
   const booking = findBooking(ctx.data, ctx.params.uid);
   const body = await ctx.body();
-  if (typeof body.host === "boolean") booking.absentHost = body.host;
   const updates = Array.isArray(body.attendees) ? (body.attendees as JsonObject[]) : [];
-  for (const update of updates) {
+  const validated = updates.map((update) => {
     const attendee = (booking.attendees as JsonObject[]).find(
       (item) => String(item.email).toLowerCase() === String(update.email).toLowerCase()
     );
     if (!attendee)
       badRequest(`Attendee with email ${String(update.email)} is not part of this booking.`);
-    attendee.absent = Boolean(update.absent);
-  }
+    return { attendee, absent: Boolean(update.absent) };
+  });
+  if (typeof body.host === "boolean") booking.absentHost = body.host;
+  for (const update of validated) update.attendee.absent = update.absent;
   touch(ctx.store, booking);
   return ok(booking);
 }
@@ -463,23 +472,26 @@ async function addGuests(ctx: Context): Promise<Response> {
   const guests = Array.isArray(body.guests) ? (body.guests as JsonObject[]) : [];
   if (!guests.length) badRequest("guests must contain at least 1 element");
   const attendees = booking.attendees as JsonObject[];
-  for (const guest of guests) {
+  const emails = new Set(attendees.map((item) => String(item.email).toLowerCase()));
+  const added = guests.map((guest) => {
     const email = String(guest.email ?? "").trim();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
       badRequest(`${email || "(empty)"} is not a valid email`);
-    if (attendees.some((item) => String(item.email).toLowerCase() === email.toLowerCase())) {
+    if (emails.has(email.toLowerCase())) {
       badRequest(`${email} is already an attendee of this booking`);
     }
-    attendees.push({
+    emails.add(email.toLowerCase());
+    return {
       name: typeof guest.name === "string" && guest.name ? guest.name : email.split("@")[0],
       email,
       displayEmail: email,
       timeZone: (attendees[0]?.timeZone as string) ?? "UTC",
       language: "en",
       absent: false,
-    });
-    (booking.guests as string[]).push(email);
-  }
+    };
+  });
+  attendees.push(...added);
+  (booking.guests as string[]).push(...added.map((guest) => guest.email));
   touch(ctx.store, booking);
   return ok(booking);
 }
@@ -529,7 +541,7 @@ async function createEventType(ctx: Context): Promise<Response> {
       `User with id=${String(data.me.id)} already has event type with slug=${String(body.slug)}`
     );
   }
-  const template = clone(data.eventTypes[0]);
+  const template = eventTypeDefaults();
   const created: JsonObject = {
     ...template,
     title: "",
@@ -540,7 +552,7 @@ async function createEventType(ctx: Context): Promise<Response> {
     recurrence: null,
     lengthInMinutesOptions: [],
     ...body,
-    id: store.nextId(data.eventTypes),
+    id: store.nextEventTypeId(),
     ownerId: data.me.id as number,
     users: [data.me.username as string],
     bookingUrl: `${data.meta.appUrl}/${String(data.me.username)}/${String(body.slug)}`,
@@ -568,6 +580,8 @@ function deleteEventType(ctx: Context): Response {
   const { data, params } = ctx;
   const eventType = findEventType(data, params.id);
   data.eventTypes = data.eventTypes.filter((item) => item !== eventType);
+  data.privateLinks = data.privateLinks.filter((item) => item.eventTypeId !== eventType.id);
+  data.eventTypeWebhooks = data.eventTypeWebhooks.filter((item) => item.eventTypeId !== eventType.id);
   return ok({
     id: eventType.id,
     lengthInMinutes: eventType.lengthInMinutes,
@@ -582,6 +596,12 @@ function findPrivateLink(data: SeedData, eventTypeId: string, linkId: string): J
       (link) => String(link.eventTypeId) === eventTypeId && link.linkId === linkId
     ) ?? notFound(`Private link ${linkId} not found`)
   );
+}
+
+function privateLinkExpiry(value: string): string {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) badRequest("expiresAt must be a valid date");
+  return iso(date);
 }
 
 function refreshPrivateLink(link: JsonObject, now: number) {
@@ -601,7 +621,7 @@ async function createPrivateLink(ctx: Context): Promise<Response> {
     isExpired: false,
     bookingUrl: `${data.meta.appUrl}/d/${linkId}/${String(eventType.slug)}`,
   };
-  if (typeof body.expiresAt === "string") link.expiresAt = iso(new Date(body.expiresAt));
+  if (typeof body.expiresAt === "string") link.expiresAt = privateLinkExpiry(body.expiresAt);
   else {
     link.maxUsageCount = typeof body.maxUsageCount === "number" ? body.maxUsageCount : 1;
     link.usageCount = 0;
@@ -615,7 +635,7 @@ async function updatePrivateLink(ctx: Context): Promise<Response> {
   const link = findPrivateLink(ctx.data, ctx.params.id, ctx.params.linkId);
   const body = await ctx.body();
   if (typeof body.expiresAt === "string") {
-    link.expiresAt = iso(new Date(body.expiresAt));
+    link.expiresAt = privateLinkExpiry(body.expiresAt);
     delete link.maxUsageCount;
     delete link.usageCount;
   }
@@ -634,8 +654,7 @@ function deletePrivateLink(ctx: Context): Response {
   return ok({ linkId: link.linkId, message: "Private link deleted successfully" });
 }
 
-async function webhookInput(ctx: Context, existing?: JsonObject): Promise<JsonObject> {
-  const body = await ctx.body();
+function webhookInput(body: JsonObject, existing?: JsonObject): JsonObject {
   const next: JsonObject = existing
     ? { ...existing }
     : { active: true, payloadTemplate: "", triggers: [] };
@@ -841,8 +860,8 @@ async function createCalEvent(ctx: Context, teamId: number | null): Promise<Resp
     slug: data.calEvents.some((item) => item.slug === slug) ? `${slug}-${uuid.slice(-4)}` : slug,
     title: body.title,
     description: null,
-    startTime: iso(new Date(body.startTime as string)),
-    endTime: iso(new Date(body.endTime as string)),
+    startTime: new Date(body.startTime as string).toISOString(),
+    endTime: new Date(body.endTime as string).toISOString(),
     timeZone: (body.timeZone as string) ?? data.me.timeZone,
     visibility: (body.visibility as string) ?? "PUBLIC",
     requiresApproval: Boolean(body.requiresApproval),
@@ -873,7 +892,24 @@ async function createCalEvent(ctx: Context, teamId: number | null): Promise<Resp
 async function updateCalEvent(ctx: Context): Promise<Response> {
   const event = findCalEvent(ctx.data, ctx.params.uuid);
   const body = await ctx.body();
-  const { uuid: _uuid, publishedAt: _published, cancelledAt: _cancelled, ...changes } = body;
+  const {
+    uuid: _uuid,
+    publishedAt: _published,
+    cancelledAt: _cancelled,
+    confirmedCount: _confirmedCount,
+    ...changes
+  } = body;
+  const start = changes.startTime ?? event.startTime;
+  const end = changes.endTime ?? event.endTime;
+  if (
+    typeof start !== "string" ||
+    typeof end !== "string" ||
+    !Number.isFinite(Date.parse(start)) ||
+    !Number.isFinite(Date.parse(end)) ||
+    Date.parse(end) <= Date.parse(start)
+  ) {
+    badRequest("endTime must be after a valid startTime");
+  }
   if (Array.isArray(changes.hosts)) {
     const candidates = [
       {
@@ -898,6 +934,7 @@ async function updateCalEvent(ctx: Context): Promise<Response> {
       }));
   }
   Object.assign(event, changes);
+  recountCalEvent(ctx.data, ctx.params.uuid);
   return ok(event);
 }
 
@@ -1039,6 +1076,7 @@ function decideRegistration(ctx: Context): Response {
 function approveAll(ctx: Context): Response {
   const { data, params, store } = ctx;
   const event = findCalEvent(data, params.uuid);
+  recountCalEvent(data, params.uuid);
   let approvedCount = 0;
   let notSeatedCount = 0;
   for (const row of registrations(data, params.uuid)) {
@@ -1048,12 +1086,16 @@ function approveAll(ctx: Context): Response {
       notSeatedCount += 1;
       continue;
     }
-    row.status = "CONFIRMED";
+    row.status = event.paymentsEnabled ? "PENDING_PAYMENT" : "CONFIRMED";
     row.decidedAt = nowIso(store);
     approvedCount += 1;
     recountCalEvent(data, params.uuid);
   }
-  return ok({ kind: "completed", approvedCount, notSeatedCount });
+  return ok(
+    event.paymentsEnabled
+      ? { kind: "started", total: approvedCount }
+      : { kind: "completed", approvedCount, notSeatedCount }
+  );
 }
 
 function checkIn(data: SeedData, row: JsonObject, store: MockStore): JsonObject {
@@ -1202,6 +1244,8 @@ export interface HandlerOptions {
   requireConsent?: boolean;
   /** Where unmocked assets (app icons, avatars) come from. */
   assetOrigin?: string;
+  /** Separate operator credential for fixture inspection and mutation. */
+  operatorKey?: string;
   log?: (line: string) => void;
 }
 
@@ -1415,9 +1459,12 @@ const ROUTES: Route[] = [
       "darkBrandColor",
       "theme",
     ];
+    const schedule =
+      body.defaultScheduleId === undefined
+        ? undefined
+        : findSchedule(ctx.data, String(body.defaultScheduleId));
     for (const key of editable) if (body[key] !== undefined) ctx.data.me[key] = body[key];
-    if (body.defaultScheduleId !== undefined)
-      makeDefaultSchedule(ctx.data, findSchedule(ctx.data, String(body.defaultScheduleId)));
+    if (schedule) makeDefaultSchedule(ctx.data, schedule);
     return ok(ctx.data.me);
   }),
   route(
@@ -1481,7 +1528,7 @@ const ROUTES: Route[] = [
   route("POST", "/v2/event-types/:id/webhooks", async (ctx) => {
     const eventType = findEventType(ctx.data, ctx.params.id);
     const hook = {
-      ...(await webhookInput(ctx)),
+      ...webhookInput(await ctx.body()),
       id: ctx.store.nextId([...ctx.data.webhooks, ...ctx.data.eventTypeWebhooks]),
       eventTypeId: eventType.id as number,
     };
@@ -1489,12 +1536,13 @@ const ROUTES: Route[] = [
     return ok(hook, 201);
   }),
   route("PATCH", "/v2/event-types/:id/webhooks/:webhookId", async (ctx) => {
+    const body = await ctx.body();
     const index = ctx.data.eventTypeWebhooks.findIndex(
       (hook) =>
         String(hook.id) === ctx.params.webhookId && String(hook.eventTypeId) === ctx.params.id
     );
     if (index < 0) notFound(`Webhook ${ctx.params.webhookId} not found`);
-    ctx.data.eventTypeWebhooks[index] = await webhookInput(ctx, ctx.data.eventTypeWebhooks[index]);
+    ctx.data.eventTypeWebhooks[index] = webhookInput(body, ctx.data.eventTypeWebhooks[index]);
     return ok(ctx.data.eventTypeWebhooks[index]);
   }),
   route("DELETE", "/v2/event-types/:id/webhooks/:webhookId", (ctx) => {
@@ -1527,7 +1575,7 @@ const ROUTES: Route[] = [
   ),
   route("POST", "/v2/webhooks", async (ctx) => {
     const hook = {
-      ...(await webhookInput(ctx)),
+      ...webhookInput(await ctx.body()),
       id: ctx.store.nextId([...ctx.data.webhooks, ...ctx.data.eventTypeWebhooks]),
       userId: ctx.data.me.id as number,
     };
@@ -1535,9 +1583,10 @@ const ROUTES: Route[] = [
     return ok(hook, 201);
   }),
   route("PATCH", "/v2/webhooks/:webhookId", async (ctx) => {
+    const body = await ctx.body();
     const index = ctx.data.webhooks.findIndex((hook) => String(hook.id) === ctx.params.webhookId);
     if (index < 0) notFound(`Webhook ${ctx.params.webhookId} not found`);
-    ctx.data.webhooks[index] = await webhookInput(ctx, ctx.data.webhooks[index]);
+    ctx.data.webhooks[index] = webhookInput(body, ctx.data.webhooks[index]);
     return ok(ctx.data.webhooks[index]);
   }),
   route("DELETE", "/v2/webhooks/:webhookId", (ctx) => {
@@ -1577,7 +1626,7 @@ const ROUTES: Route[] = [
   route("DELETE", "/v2/events/:uuid/locations/:locationId", removeCalEventLocation),
   route("POST", "/v2/events/:uuid/cover-image", (ctx) => {
     const event = findCalEvent(ctx.data, ctx.params.uuid);
-    event.coverImageUrl = `${ctx.data.meta.appUrl}/__mock/media/cover-${String(event.uuid)}.jpg?v=${ctx.store.clock()}`;
+    event.coverImageUrl = `${ctx.data.meta.appUrl}/__mock/media/cover-${String(event.uuid)}.png?v=${ctx.store.clock()}`;
     return ok({ coverImageUrl: event.coverImageUrl }, 201);
   }),
   route("DELETE", "/v2/events/:uuid/cover-image", (ctx) => {
@@ -1644,7 +1693,13 @@ const ROUTES: Route[] = [
 ];
 
 /** Mock-only endpoints for tests and scripts. */
-function adminRoute(store: MockStore, url: URL, method: string): Response | null {
+function adminRoute(store: MockStore, url: URL, method: string, req: Request, options: HandlerOptions): Response | null {
+  if (
+    ["/__mock/reset", "/__mock/expire-tokens", "/__mock/seed"].includes(url.pathname) &&
+    (!options.operatorKey || req.headers.get("x-mock-operator-key") !== options.operatorKey)
+  ) {
+    return apiError(url, 403, "Mock operator credential required.");
+  }
   if (url.pathname === "/__mock/health") return json({ ok: true });
   if (url.pathname === "/__mock/state" && method === "GET") {
     const data = store.data;
@@ -1671,10 +1726,15 @@ function adminRoute(store: MockStore, url: URL, method: string): Response | null
   if (url.pathname === "/__mock/expire-tokens" && method === "POST") {
     return json({ ok: true, expired: store.expireAccessTokens() });
   }
-  if (url.pathname === "/__mock/seed" && method === "GET") return json(store.data);
+  if (url.pathname === "/__mock/seed" && method === "GET") {
+    const data = clone(store.data);
+    for (const hook of [...data.webhooks, ...data.eventTypeWebhooks]) delete hook.secret;
+    return json(data);
+  }
   if (url.pathname.startsWith("/__mock/media/")) {
-    return new Response(`Mock media file: ${url.pathname.slice("/__mock/media/".length)}\n`, {
-      headers: { "Content-Type": "text/plain" },
+    const fixture = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZkAAAAASUVORK5CYII=";
+    return new Response(Uint8Array.from(atob(fixture), (char) => char.charCodeAt(0)), {
+      headers: { "Content-Type": "image/png" },
     });
   }
   return null;
@@ -1687,17 +1747,17 @@ export function createHandler(store: MockStore, options: HandlerOptions = {}) {
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
     try {
-      const admin = adminRoute(store, url, method);
+      const admin = adminRoute(store, url, method, req, options);
       if (admin) return admin;
 
       // The web app's OAuth endpoints.
       if (url.pathname === "/auth/oauth2/authorize" && method === "GET")
         return authorize(store, url, options);
       if (url.pathname === "/api/auth/oauth/token" && method === "POST")
-        return exchangeCode(store, req);
+        return await exchangeCode(store, req);
       if (url.pathname === "/api/auth/oauth/refreshToken" && method === "POST")
-        return refresh(store, req);
-      if (url.pathname === "/api/auth/oauth/revoke" && method === "POST") return revoke(store, req);
+        return await refresh(store, req);
+      if (url.pathname === "/api/auth/oauth/revoke" && method === "POST") return await revoke(store, req);
 
       if (url.pathname.startsWith("/v2/")) {
         const match = ROUTES.map((candidate) => ({
@@ -1723,7 +1783,9 @@ export function createHandler(store: MockStore, options: HandlerOptions = {}) {
         match.candidate.keys.forEach((key, index) => {
           params[key] = decodeURIComponent(match.found?.[index + 1] ?? "");
         });
-        let parsed: Promise<JsonObject> | null = null;
+        const hasBody = method === "POST" || method === "PATCH" || method === "PUT";
+        const isImageUpload = /\/(cover-image|person-avatar)$/.test(url.pathname);
+        const parsed = hasBody && !isImageUpload ? await readBody(req) : {};
         const ctx: Context = {
           req,
           url,
@@ -1731,10 +1793,7 @@ export function createHandler(store: MockStore, options: HandlerOptions = {}) {
           store,
           data: store.data,
           userId: userId ?? 0,
-          body: () => {
-            parsed ??= readBody(req);
-            return parsed;
-          },
+          body: () => Promise.resolve(parsed),
         };
         return await match.candidate.handler(ctx);
       }
@@ -1757,6 +1816,9 @@ export function createHandler(store: MockStore, options: HandlerOptions = {}) {
       // App-store icons and other static assets come from production.
       return redirect(`${assetOrigin}${url.pathname}${url.search}`);
     } catch (error) {
+      if (url.pathname.startsWith("/api/auth/oauth/") && error instanceof HttpError) {
+        return oauthError(error.status, "invalid_request", error.message);
+      }
       if (error instanceof HttpError) return apiError(url, error.status, error.message);
       options.log?.(
         `ERROR ${method} ${url.pathname}: ${error instanceof Error ? error.stack : String(error)}`

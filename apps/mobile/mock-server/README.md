@@ -26,7 +26,7 @@ EXPO_PUBLIC_CALCOM_OAUTH_REDIRECT_URI=expo-wxt-app://oauth/callback
 
 Remove those lines to go back to production. `EXPO_PUBLIC_CAL_APP_URL` and
 `EXPO_PUBLIC_CAL_API_URL` replace both regions' hosts (see `utils/region.ts`), so never set
-them for a release build.
+them for a release build. Overrides are ignored outside development bundles.
 
 Then tap **Continue with Cal.com**. The mock approves at once and you're signed in as the
 seeded host, Avery Chen.
@@ -90,10 +90,12 @@ Routes the mock doesn't implement answer 404 and are listed in `GET /__mock/stat
 
 ## Mock-only endpoints
 
+For reset, token expiry and seed inspection, send the `X-Mock-Operator-Key` header shown at startup (or set `MOCK_CAL_OPERATOR_KEY` before launching). This is separate from app OAuth tokens. Seed inspection redacts webhook secrets.
+
 | Endpoint | What it does |
 |---|---|
 | `GET /__mock/state` | Counts, OAuth clients, and requests to unimplemented routes. |
-| `GET /__mock/seed` | The whole current data set. |
+| `GET /__mock/seed` | Current data set, with webhook secrets removed. |
 | `POST /__mock/reset[?now=ISO]` | Rebuild the seed (around now, or the given time). Tokens stay valid. |
 | `POST /__mock/expire-tokens` | Expire every access token, to test the app's refresh path. |
 
